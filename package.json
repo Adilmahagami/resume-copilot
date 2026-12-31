@@ -1,0 +1,16 @@
+{
+  "name": "ai-resume-copilot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Personal AI Resume Builder, PDF Exporter & Job Apply Copilot",
+  "scripts": {
+    "install:all": "npm.cmd --prefix server install && npm.cmd --prefix client install",
+    "dev": "concurrently -n API,UI -c cyan,green \"npm.cmd --prefix server run dev\" \"npm.cmd --prefix client run dev\"",
+    "build": "npm.cmd --prefix server run build && npm.cmd --prefix client run build",
+    "start": "npm.cmd --prefix server run start",
+    "test:server": "npm.cmd --prefix server test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
