@@ -63,6 +63,11 @@ dialog:modal {
   inline-size: min(94dvw, 42rem);
 }
 
+dialog.copilot-dialog:modal {
+  max-block-size: min(95dvh, 58rem);
+  inline-size: min(96dvw, 70rem);
+}
+
 dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;

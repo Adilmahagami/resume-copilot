@@ -11,7 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ResumeDetail, ResumeSummary, TailoredResumeContent } from '../types';
+import type { ResumeDetail, TailoredResumeContent } from '../types';
 import { EmailApplyDialog } from './EmailApplyDialog';
 import { ResumePreview } from './ResumePreview';
 import { WebApplyDialog } from './WebApplyDialog';
@@ -19,17 +19,20 @@ import { WebApplyDialog } from './WebApplyDialog';
 interface ResumeStudioTabProps {
   readyKeysCount: number;
   hasPersonalName: boolean;
-  onGoToTab: (tab: 'profile' | 'keys' | 'applications') => void;
-  onApplicationChanged: () => Promise<void>;
+  selectedResumeId: string | null;
+  onClearSelectedResume: () => void;
+  onGoToTab: (tab: 'profile' | 'keys' | 'applications' | 'history') => void;
+  onDataChanged: () => Promise<void>;
 }
 
 export function ResumeStudioTab({
   readyKeysCount,
   hasPersonalName,
+  selectedResumeId,
+  onClearSelectedResume,
   onGoToTab,
-  onApplicationChanged,
+  onDataChanged,
 }: ResumeStudioTabProps) {
-  const [savedList, setSavedList] = useState<ResumeSummary[]>([]);
   const [activeResume, setActiveResume] = useState<ResumeDetail | null>(null);
   const [jdText, setJdText] = useState('');
   const [jobUrl, setJobUrl] = useState('');
@@ -43,25 +46,15 @@ export function ResumeStudioTab({
   const [emailModalOpen, setEmailModalOpen] = useState(false);
   const [webModalOpen, setWebModalOpen] = useState(false);
 
-  async function loadResumesList(selectId?: string) {
-    const res = await api.get<{ resumes: ResumeSummary[] }>('/api/resumes');
-    setSavedList(res.resumes);
-    if (selectId) {
-      const detail = await api.get<ResumeDetail>(`/api/resumes/${selectId}`);
-      setActiveResume(detail);
-    }
-  }
-
   useEffect(() => {
-    loadResumesList().catch(() => {});
-  }, []);
-
-  async function openSavedResume(id: string) {
+    if (!selectedResumeId) return;
     setFeedback(null);
     setWorkersUsed([]);
-    const detail = await api.get<ResumeDetail>(`/api/resumes/${id}`);
-    setActiveResume(detail);
-  }
+    api
+      .get<ResumeDetail>(`/api/resumes/${selectedResumeId}`)
+      .then((detail) => setActiveResume(detail))
+      .catch(() => {});
+  }, [selectedResumeId]);
 
   async function handleGenerate(e: React.FormEvent) {
     e.preventDefault();
@@ -75,8 +68,7 @@ export function ResumeStudioTab({
       });
       setActiveResume(res.resume);
       setWorkersUsed(res.workersUsed);
-      await loadResumesList();
-      await onApplicationChanged();
+      await onDataChanged();
       setFeedback({
         ok: true,
         text: `Tailored resume ready (${res.resume.jdAnalysis.matchScore}% ATS keyword match). Review any highlighted AI additions before exporting.`,
@@ -118,7 +110,7 @@ export function ResumeStudioTab({
         jdAnalysis: res.jdAnalysis,
         resumeContent: res.resumeContent,
       });
-      await loadResumesList();
+      await onDataChanged();
       setFeedback({ ok: true, text: 'Edits saved.' });
       return true;
     } catch (err) {
@@ -140,8 +132,7 @@ export function ResumeStudioTab({
         `/api/resumes/${activeResume.id}/export-pdf`
       );
       setActiveResume((prev) => (prev ? { ...prev, pdfFilename: res.filename, hasPdf: true } : prev));
-      await loadResumesList();
-      await onApplicationChanged();
+      await onDataChanged();
       setFeedback({ ok: true, text: `Exported PDF: ${res.filename}` });
       return res.filename;
     } catch (err) {
@@ -167,6 +158,7 @@ export function ResumeStudioTab({
             type="button"
             onClick={() => {
               setActiveResume(null);
+              onClearSelectedResume();
               setFeedback(null);
               setWorkersUsed([]);
             }}
@@ -206,28 +198,6 @@ export function ResumeStudioTab({
               </button>
             )}
           </div>
-        </div>
-      )}
-
-      {/* Saved Resumes Picker */}
-      {savedList.length > 0 && (
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
-          <span className="text-xs font-semibold text-slate-500 shrink-0">Recent:</span>
-          {savedList.slice(0, 8).map((r) => (
-            <button
-              key={r.id}
-              type="button"
-              onClick={() => openSavedResume(r.id)}
-              className={`shrink-0 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                activeResume?.id === r.id
-                  ? 'border-blue-700 bg-blue-50 text-blue-900'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              {r.company ? `${r.company} · ` : ''}
-              {r.jobTitle} ({r.matchScore}%)
-            </button>
-          ))}
         </div>
       )}
 
@@ -760,7 +730,7 @@ export function ResumeStudioTab({
         resume={activeResume}
         onClose={() => setEmailModalOpen(false)}
         onExportPdfFirst={handleExportPdf}
-        onSent={onApplicationChanged}
+        onSent={onDataChanged}
       />
 
       <WebApplyDialog
@@ -768,7 +738,7 @@ export function ResumeStudioTab({
         resume={activeResume}
         onClose={() => setWebModalOpen(false)}
         onExportPdfFirst={handleExportPdf}
-        onUpdated={onApplicationChanged}
+        onUpdated={onDataChanged}
       />
     </div>
   );

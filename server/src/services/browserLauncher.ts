@@ -30,10 +30,11 @@ export async function launchHeadlessBrowser(): Promise<Browser> {
 }
 
 export async function launchPersistentCopilotContext(): Promise<BrowserContext> {
+  const headless = process.env.COPILOT_HEADLESS === '1';
   const commonOpts = {
-    headless: false,
-    viewport: null as null,
-    args: ['--start-maximized'],
+    headless,
+    viewport: headless ? { width: 1280, height: 800 } : (null as null),
+    args: headless ? [] : ['--start-maximized'],
   };
 
   try {

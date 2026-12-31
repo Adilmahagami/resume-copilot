@@ -238,6 +238,20 @@ export async function applyRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  app.get<{ Params: { sessionId: string } }>('/api/apply/web/:sessionId', async (req, reply) => {
+    const info = webApplyCopilot.getSessionInfo(req.params.sessionId);
+    if (!info) return reply.code(404).send({ error: 'Session not found.' });
+    return { session: info };
+  });
+
+  app.get<{ Params: { sessionId: string } }>('/api/apply/web/:sessionId/screenshot', async (req, reply) => {
+    const buf = webApplyCopilot.getScreenshot(req.params.sessionId);
+    if (!buf) return reply.code(404).send({ error: 'Screenshot not ready yet.' });
+    reply.header('Content-Type', 'image/jpeg');
+    reply.header('Cache-Control', 'no-store');
+    return reply.send(buf);
+  });
+
   app.get<{ Params: { sessionId: string } }>('/api/apply/web/:sessionId/events', async (req, reply) => {
     const info = webApplyCopilot.getSessionInfo(req.params.sessionId);
     if (!info) return reply.code(404).send({ error: 'Session not found.' });
@@ -254,8 +268,12 @@ export async function applyRoutes(app: FastifyInstance): Promise<void> {
 
     push(info);
     const unsub = webApplyCopilot.subscribe(req.params.sessionId, push);
+    const keepalive = setInterval(() => {
+      reply.raw.write(': keepalive\n\n');
+    }, 10_000);
 
     req.raw.on('close', () => {
+      clearInterval(keepalive);
       unsub();
     });
   });
@@ -263,9 +281,25 @@ export async function applyRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Params: { sessionId: string } }>('/api/apply/web/:sessionId/resume', async (req, reply) => {
     try {
       await webApplyCopilot.resumeAutofill(req.params.sessionId);
-      return { ok: true };
+      return { ok: true, session: webApplyCopilot.getSessionInfo(req.params.sessionId) };
     } catch (err) {
       return reply.code(400).send({ error: err instanceof Error ? err.message : 'Unable to resume session.' });
+    }
+  });
+
+  app.post<{ Params: { sessionId: string } }>('/api/apply/web/:sessionId/action', async (req, reply) => {
+    const body = (req.body || {}) as {
+      action: 'refresh_view' | 'bring_to_front' | 'click_button' | 'fill_field';
+      buttonIndex?: number;
+      isSubmit?: boolean;
+      fieldIndex?: number;
+      value?: string;
+    };
+    try {
+      const session = await webApplyCopilot.performAction(req.params.sessionId, body);
+      return { ok: true, session };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Action failed.' });
     }
   });
 

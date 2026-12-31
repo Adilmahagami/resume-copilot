@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import test from 'node:test';
 import { buildApp } from './index.js';
 import { keyPool } from './services/keyPool.js';
 import { exportResumeToPdf } from './services/pdfRenderer.js';
 import { recomputeMatchScore } from './services/jdTailor.js';
+import { webApplyCopilot } from './services/webApplyCopilot.js';
 import type { JdAnalysis, TailoredResumeContent } from './types.js';
 
 test('API keys CRUD masks secrets and never returns raw key', async () => {
@@ -220,5 +222,117 @@ test('Playwright PDF export produces a valid PDF file', async () => {
     if (fs.existsSync(exported.fullPath)) {
       fs.unlinkSync(exported.fullPath);
     }
+  }
+});
+
+test('WebApplyCopilot captures live screenshots, detects Next/Submit buttons, and supports manual Continue/Submit', async () => {
+  process.env.COPILOT_HEADLESS = '1';
+
+  const html = `<!doctype html><html><head><title>Demo Job Application</title></head><body>
+    <h1>Apply for Frontend Engineer</h1>
+    <div id="step1">
+      <label for="full_name">Full Name</label>
+      <input id="full_name" name="full_name" type="text" required />
+      <label for="resume_file">Resume PDF</label>
+      <input id="resume_file" name="resume_file" type="file" accept=".pdf" />
+      <button type="button" onclick="document.getElementById('step1').style.display='none'; document.getElementById('step2').style.display='block';">Next</button>
+    </div>
+    <div id="step2" style="display:none">
+      <label for="why_us">Why do you want to join?</label>
+      <input id="why_us" name="why_us" type="text" required />
+      <button type="button" onclick="document.getElementById('step2').style.display='none'; document.getElementById('done').style.display='block';">Submit Application</button>
+    </div>
+    <div id="done" style="display:none"><h2>Thank you for applying!</h2></div>
+  </body></html>`;
+
+  const mockServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(html);
+  });
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = mockServer.address() as { port: number };
+  const targetUrl = `http://127.0.0.1:${addr.port}/`;
+
+  const pdf = await exportResumeToPdf({
+    resumeId: 'test-web-apply',
+    company: 'DemoCo',
+    jobTitle: 'Frontend',
+    resume: {
+      header: {
+        fullName: 'Adil Demo',
+        email: 'adil@example.com',
+        phone: '',
+        location: '',
+        headline: 'Frontend',
+        linkedinUrl: '',
+        githubUrl: '',
+        portfolioUrl: '',
+      },
+      summary: 'React dev',
+      summaryIsAiSuggested: false,
+      skillGroups: [],
+      experiences: [],
+      projects: [],
+      education: [],
+      paperSize: 'A4',
+    },
+  });
+
+  // Disable real keys temporarily & add fake key? No — use real pool or test with existing key if present, or mock keyPool.generateJson!
+  const origGenerateJson = keyPool.generateJson.bind(keyPool);
+  keyPool.generateJson = async () => ({
+    data: { mappings: [{ index: 0, value: 'Adil Demo', confidence: 'high' }] } as never,
+    keyLabel: 'Mock',
+  });
+
+  const sessionId = 'test-session-1';
+  try {
+    await webApplyCopilot.startSession({
+      sessionId,
+      applicationId: 'non-existent-app-id',
+      targetUrl,
+      pdfPath: pdf.fullPath,
+      jdText: 'Frontend Engineer React TypeScript',
+    });
+
+    // Wait for step 1 pause
+    let info = webApplyCopilot.getSessionInfo(sessionId);
+    const deadline = Date.now() + 15000;
+    while (info && info.state !== 'awaiting_user_submit' && info.state !== 'error' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      info = webApplyCopilot.getSessionInfo(sessionId);
+    }
+
+    assert.ok(info, 'Session should exist');
+    assert.equal(info.state, 'awaiting_user_submit');
+    assert.ok(info.screenshotUpdatedAt, 'Live screenshot should be captured');
+    assert.ok(webApplyCopilot.getScreenshot(sessionId)!.subarray(0, 2).equals(Buffer.from([0xff, 0xd8])), 'Screenshot should be JPEG');
+    assert.ok(info.filledFields.some((f) => f.status === 'uploaded'), 'Resume PDF should be uploaded');
+    const nextBtn = info.detectedButtons.find((b) => b.kind === 'next');
+    assert.ok(nextBtn, 'Next button should be detected on Step 1');
+
+    // Click Continue -> Next Step
+    const step2Info = await webApplyCopilot.performAction(sessionId, {
+      action: 'click_button',
+      buttonIndex: nextBtn.index,
+      isSubmit: false,
+    });
+    assert.equal(step2Info.state, 'awaiting_user_submit');
+    const submitBtn = step2Info.detectedButtons.find((b) => b.kind === 'submit');
+    assert.ok(submitBtn, 'Submit Application button should be detected on Step 2');
+
+    // Click Confirm & Submit
+    const finalInfo = await webApplyCopilot.performAction(sessionId, {
+      action: 'click_button',
+      buttonIndex: submitBtn.index,
+      isSubmit: true,
+    });
+    assert.equal(finalInfo.state, 'completed');
+  } finally {
+    keyPool.generateJson = origGenerateJson;
+    await webApplyCopilot.closeSession(sessionId, false);
+    mockServer.close();
+    if (fs.existsSync(pdf.fullPath)) fs.unlinkSync(pdf.fullPath);
+    delete process.env.COPILOT_HEADLESS;
   }
 });

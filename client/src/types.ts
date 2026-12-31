@@ -1,4 +1,4 @@
-export type NavTabId = 'studio' | 'profile' | 'applications' | 'keys' | 'settings';
+export type NavTabId = 'studio' | 'history' | 'profile' | 'applications' | 'keys' | 'settings';
 
 export interface PersonalProfile {
   fullName: string;
@@ -216,10 +216,25 @@ export interface AppSettings {
   hasSmtpPass: boolean;
 }
 
+export interface FilledFieldReport {
+  index: number;
+  label: string;
+  value: string;
+  status: 'filled' | 'skipped' | 'uploaded';
+}
+
+export interface DetectedButton {
+  index: number;
+  text: string;
+  kind: 'apply_trigger' | 'next' | 'submit';
+}
+
 export interface CopilotSessionInfo {
   id: string;
   applicationId: string;
   targetUrl: string;
+  currentUrl: string;
+  pageTitle: string;
   state:
     | 'launching'
     | 'navigating'
@@ -231,4 +246,7 @@ export interface CopilotSessionInfo {
     | 'closed';
   logs: Array<{ at: string; text: string }>;
   pauseReason: string | null;
+  screenshotUpdatedAt: string | null;
+  filledFields: FilledFieldReport[];
+  detectedButtons: DetectedButton[];
 }
