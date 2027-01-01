@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db/database.js';
 import { generateEmailApplicationDraft, sendApplicationEmail } from '../services/emailCopilot.js';
+import { mapFieldsWithAi, type UniversalFieldDescriptor } from '../services/formMapper.js';
 import { webApplyCopilot } from '../services/webApplyCopilot.js';
 import { TailoredResumeContentSchema } from '../types.js';
 
@@ -301,6 +302,61 @@ export async function applyRoutes(app: FastifyInstance): Promise<void> {
     } catch (err) {
       return reply.code(400).send({ error: err instanceof Error ? err.message : 'Action failed.' });
     }
+  });
+
+  app.post('/api/apply/map-fields', async (req, reply) => {
+    const body = (req.body || {}) as {
+      resumeId?: string;
+      jdText?: string;
+      pageUrl?: string;
+      pageTitle?: string;
+      fields?: UniversalFieldDescriptor[];
+    };
+    if (!Array.isArray(body.fields)) {
+      return reply.code(400).send({ error: 'fields array is required.' });
+    }
+    try {
+      const result = await mapFieldsWithAi({
+        fields: body.fields,
+        resumeId: body.resumeId,
+        jdText: body.jdText,
+        pageUrl: body.pageUrl,
+        pageTitle: body.pageTitle,
+      });
+      return result;
+    } catch (err) {
+      return reply.code(500).send({ error: err instanceof Error ? err.message : 'AI field mapping failed.' });
+    }
+  });
+
+  app.post('/api/apply/extension/mark-applied', async (req) => {
+    const body = (req.body || {}) as { resumeId?: string; targetUrl?: string; pageTitle?: string };
+    const now = new Date().toISOString();
+    if (body.resumeId) {
+      const existing = db.prepare(`SELECT id FROM applications WHERE resume_id = ? LIMIT 1`).get(body.resumeId) as
+        | { id: string }
+        | undefined;
+      if (existing) {
+        db.prepare(
+          `UPDATE applications SET channel = 'web_form', target_url = COALESCE(NULLIF(?, ''), target_url), status = 'applied', applied_at = ?, updated_at = ? WHERE id = ?`
+        ).run(body.targetUrl || '', now, now, existing.id);
+        return { ok: true, applicationId: existing.id };
+      }
+    }
+    const id = crypto.randomUUID();
+    db.prepare(
+      `INSERT INTO applications (id, resume_id, company, job_title, channel, target_url, status, applied_at, created_at, updated_at)
+       VALUES (?, ?, '', ?, 'web_form', ?, 'applied', ?, ?, ?)`
+    ).run(
+      id,
+      body.resumeId || null,
+      (body.pageTitle || 'Web Application').slice(0, 120),
+      body.targetUrl || '',
+      now,
+      now,
+      now
+    );
+    return { ok: true, applicationId: id };
   });
 
   app.post<{ Params: { sessionId: string } }>('/api/apply/web/:sessionId/close', async (req) => {

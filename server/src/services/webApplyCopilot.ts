@@ -2,12 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type { BrowserContext, Page } from 'playwright';
-import { z } from 'zod';
 import { launchPersistentCopilotContext } from './browserLauncher.js';
-import { loadMasterBank } from './jdTailor.js';
-import { keyPool } from './keyPool.js';
+import { mapFieldsWithAi, type UniversalFieldDescriptor } from './formMapper.js';
 import { db } from '../db/database.js';
-import type { QaDefault } from '../types.js';
 
 export type CopilotSessionState =
   | 'launching'
@@ -55,29 +52,10 @@ interface InternalSession extends CopilotSessionInfo {
   emitter: EventEmitter;
 }
 
-interface DetectedField {
+interface ScannedDomField extends UniversalFieldDescriptor {
   index: number;
-  tag: string;
-  type: string;
-  name: string;
-  id: string;
-  label: string;
-  placeholder: string;
-  required: boolean;
-  options: string[];
+  optionIds?: string[];
 }
-
-const FieldMappingSchema = z.object({
-  mappings: z
-    .array(
-      z.object({
-        index: z.number(),
-        value: z.string(),
-        confidence: z.enum(['high', 'medium', 'low']).default('medium'),
-      })
-    )
-    .default([]),
-});
 
 class WebApplyCopilotManager {
   private sessions = new Map<string, InternalSession>();
@@ -142,8 +120,9 @@ class WebApplyCopilotManager {
     try {
       return await page.evaluate<DetectedButton[]>(() => {
         document.querySelectorAll('[data-copilot-btn-idx]').forEach((el) => el.removeAttribute('data-copilot-btn-idx'));
+        // Includes [role="button"] so Google Forms <div role="button"><span>Submit</span></div> works cleanly!
         const els = Array.from(
-          document.querySelectorAll('button, input[type="submit"], input[type="button"], a[role="button"], a[href]')
+          document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"], a[href]')
         );
         const found: DetectedButton[] = [];
         const seenText = new Set<string>();
@@ -155,7 +134,7 @@ class WebApplyCopilotManager {
           if (style.display === 'none' || style.visibility === 'hidden') continue;
           const rect = htmlEl.getBoundingClientRect();
           if (rect.width < 20 || rect.height < 16) continue;
-          if ((htmlEl as HTMLButtonElement).disabled) continue;
+          if ((htmlEl as HTMLButtonElement).disabled || htmlEl.getAttribute('aria-disabled') === 'true') continue;
 
           const rawText =
             htmlEl.tagName.toLowerCase() === 'input'
@@ -167,7 +146,8 @@ class WebApplyCopilotManager {
           const lower = text.toLowerCase();
           let kind: DetectedButton['kind'] | null = null;
           if (
-            /\b(submit application|submit|send application|complete application|apply and submit)\b/.test(lower)
+            /^(submit|submit application|send|send application|complete application|apply and submit)$/.test(lower) ||
+            /\b(submit application|submit form|send application)\b/.test(lower)
           ) {
             kind = 'submit';
           } else if (
@@ -226,7 +206,7 @@ class WebApplyCopilotManager {
       emitter: new EventEmitter(),
     };
     this.sessions.set(session.id, session);
-    this.emit(session, 'launching', 'Launching persistent personal browser window...');
+    this.emit(session, 'launching', 'Launching browser window...');
 
     void this.runSessionFlow(session);
     return this.getSessionInfo(session.id)!;
@@ -260,7 +240,7 @@ class WebApplyCopilotManager {
     if (payload.action === 'bring_to_front') {
       await page.bringToFront();
       await this.captureView(session);
-      this.emit(session, undefined, 'Brought Chromium window to front.');
+      this.emit(session, undefined, 'Brought browser window to front.');
       return this.getSessionInfo(sessionId)!;
     }
 
@@ -272,18 +252,7 @@ class WebApplyCopilotManager {
 
     if (payload.action === 'fill_field' && payload.fieldIndex !== undefined) {
       const value = payload.value ?? '';
-      const locator = page.locator(`[data-copilot-idx="${payload.fieldIndex}"]`).first();
-      const tag = await locator.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'input');
-      const type = await locator.getAttribute('type').catch(() => 'text');
-
-      if (tag === 'select') {
-        await locator.selectOption({ label: value }).catch(async () => locator.selectOption(value));
-      } else if (type === 'checkbox' || type === 'radio') {
-        if (['yes', 'true', '1', 'checked'].includes(value.toLowerCase())) await locator.check();
-      } else {
-        await locator.fill(value);
-      }
-
+      await this.applyValueToTarget(page, payload.fieldIndex, value, [value]);
       const existing = session.filledFields.find((f) => f.index === payload.fieldIndex);
       if (existing) {
         existing.value = value;
@@ -306,29 +275,28 @@ class WebApplyCopilotManager {
         await page.waitForTimeout(2500);
         await this.captureView(session);
 
-        // Check whether confirmation appeared or validation/CAPTCHA remained on screen
         const postCheck = await page.evaluate(() => {
           const text = (document.body?.innerText || '').toLowerCase();
           const hasCaptcha = Boolean(
-            document.querySelector(
-              'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]'
-            )
+            document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]')
           );
           const hasErrors = Boolean(
-            document.querySelector('[aria-invalid="true"], .field-error, .error-message')
+            document.querySelector('[aria-invalid="true"], .field-error, .error-message, [role="alert"]')
           );
           const looksConfirmed =
             text.includes('thank you for applying') ||
             text.includes('application has been submitted') ||
             text.includes('application received') ||
-            text.includes('successfully submitted');
+            text.includes('successfully submitted') ||
+            text.includes('your response has been recorded') ||
+            text.includes('submit another response');
           return { hasCaptcha, hasErrors, looksConfirmed };
         });
 
         if (postCheck.hasCaptcha || (postCheck.hasErrors && !postCheck.looksConfirmed)) {
           const reason = postCheck.hasCaptcha
-            ? 'CAPTCHA appeared after clicking Submit. Please solve it in the browser window, then click Submit or Refresh View.'
-            : 'The form highlighted validation errors after clicking Submit. Check the live preview/filled fields and fix missing values.';
+            ? 'CAPTCHA appeared after clicking Submit. Solve it in the browser, then click Submit or Refresh View.'
+            : 'The form showed validation errors after clicking Submit. Check the live screenshot/fields for missing required questions.';
           this.emit(session, 'awaiting_user_submit', reason, reason);
         } else {
           const now = new Date().toISOString();
@@ -340,14 +308,13 @@ class WebApplyCopilotManager {
           this.emit(
             session,
             'completed',
-            `Clicked "${btnText}". Application status updated to Applied! Verify the confirmation screenshot above.`,
+            `Clicked "${btnText}". Application status updated to Applied! Verify the confirmation screenshot.`,
             null
           );
         }
         return this.getSessionInfo(sessionId)!;
       }
 
-      // Next / Continue / Apply trigger click -> scan next step automatically
       this.emit(session, 'filling', `Clicking "${btnText}" and scanning next step...`, null);
       await locator.click({ timeout: 10_000 });
       await page.waitForTimeout(1800);
@@ -382,6 +349,7 @@ class WebApplyCopilotManager {
   private async runSessionFlow(session: InternalSession): Promise<void> {
     try {
       const context = await launchPersistentCopilotContext();
+      await context.addInitScript('window.__name = window.__name || function(t) { return t; };');
       session.context = context;
       const page = context.pages()[0] || (await context.newPage());
       session.page = page;
@@ -392,7 +360,7 @@ class WebApplyCopilotManager {
         }
       });
 
-      this.emit(session, 'navigating', `Opening job URL: ${session.targetUrl}`);
+      this.emit(session, 'navigating', `Opening URL: ${session.targetUrl}`);
       await page.goto(session.targetUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
       await page.waitForTimeout(1500);
       await this.captureView(session);
@@ -409,11 +377,131 @@ class WebApplyCopilotManager {
     }
   }
 
+  private async applyValueToTarget(page: Page, index: number, value: string, values: string[]): Promise<boolean> {
+    const locator = page.locator(`[data-copilot-idx="${index}"]`).first();
+    const kind = await locator.getAttribute('data-copilot-kind').catch(() => 'text');
+
+    if (kind === 'select') {
+      await locator.selectOption({ label: value }).catch(async () => locator.selectOption(value));
+      return true;
+    }
+
+    if (kind === 'radio_group') {
+      const lowerVal = value.toLowerCase();
+      const clicked = await page.evaluate(
+        ({ idx, target }) => {
+          const group = document.querySelector(`[data-copilot-idx="${idx}"]`);
+          if (!group) return false;
+          const radios = Array.from(group.querySelectorAll('input[type="radio"], [role="radio"]')) as HTMLElement[];
+          for (const r of radios) {
+            const lbl = (
+              r.getAttribute('aria-label') ||
+              r.getAttribute('data-value') ||
+              r.closest('label')?.innerText ||
+              r.parentElement?.innerText ||
+              ''
+            )
+              .trim()
+              .toLowerCase();
+            if (lbl === target || lbl.includes(target) || target.includes(lbl)) {
+              r.click();
+              return true;
+            }
+          }
+          return false;
+        },
+        { idx: index, target: lowerVal }
+      );
+      return clicked;
+    }
+
+    if (kind === 'checkbox_group' || kind === 'checkbox') {
+      const targets = (values.length > 0 ? values : [value]).map((v) => v.trim().toLowerCase()).filter(Boolean);
+      const clicked = await page.evaluate(
+        ({ idx, targets: tgtList, singleKind }) => {
+          const container = document.querySelector(`[data-copilot-idx="${idx}"]`) as HTMLElement | null;
+          if (!container) return false;
+          if (singleKind === 'checkbox' && container.matches('input[type="checkbox"], [role="checkbox"]')) {
+            const wantYes = tgtList.some((v) => ['yes', 'true', '1', 'agree', 'checked'].includes(v));
+            if (wantYes) {
+              const checked =
+                (container as HTMLInputElement).checked || container.getAttribute('aria-checked') === 'true';
+              if (!checked) container.click();
+            }
+            return true;
+          }
+          const boxes = Array.from(container.querySelectorAll('input[type="checkbox"], [role="checkbox"]')) as HTMLElement[];
+          let any = false;
+          for (const b of boxes) {
+            const lbl = (
+              b.getAttribute('aria-label') ||
+              b.getAttribute('data-value') ||
+              b.closest('label')?.innerText ||
+              b.parentElement?.innerText ||
+              ''
+            )
+              .trim()
+              .toLowerCase();
+            if (tgtList.some((t) => lbl === t || lbl.includes(t) || t.includes(lbl))) {
+              const checked = (b as HTMLInputElement).checked || b.getAttribute('aria-checked') === 'true';
+              if (!checked) b.click();
+              any = true;
+            }
+          }
+          return any;
+        },
+        { idx: index, targets, singleKind: kind }
+      );
+      return clicked;
+    }
+
+    if (kind === 'listbox') {
+      await locator.click({ timeout: 5000 });
+      await page.waitForTimeout(250);
+      const lowerVal = value.toLowerCase();
+      const clicked = await page.evaluate((target) => {
+        const opts = Array.from(document.querySelectorAll('[role="option"]')) as HTMLElement[];
+        for (const opt of opts) {
+          const rect = opt.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) continue;
+          const txt = (opt.innerText || opt.getAttribute('data-value') || '').trim().toLowerCase();
+          if (!txt || txt === 'choose') continue;
+          if (txt === target || txt.includes(target) || target.includes(txt)) {
+            opt.click();
+            return true;
+          }
+        }
+        return false;
+      }, lowerVal);
+      return clicked;
+    }
+
+    // Standard text / textarea / contenteditable
+    await locator.focus().catch(() => {});
+    await locator.fill(value);
+    await locator
+      .evaluate((el, v) => {
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'input' || tag === 'textarea') {
+          const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          if (setter) setter.call(el, v);
+          else (el as HTMLInputElement).value = v;
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+      }, value)
+      .catch(() => {});
+    return true;
+  }
+
   private async detectAndFillCurrentPage(session: InternalSession): Promise<void> {
     const page = session.page;
     if (!page || page.isClosed()) return;
 
-    // Only treat *visible* password inputs or active CAPTCHAs as a pause gate
+    await page.evaluate('window.__name = window.__name || function(t) { return t; };').catch(() => {});
+
     const gateCheck = await page.evaluate(() => {
       const bodyText = (document.body?.innerText || '').toLowerCase();
       const visiblePassword = Array.from(document.querySelectorAll('input[type="password"]')).some((el) => {
@@ -434,25 +522,28 @@ class WebApplyCopilotManager {
         bodyText.includes('verify you are human') ||
         bodyText.includes('checking your browser') ||
         bodyText.includes('sign in to apply') ||
-        bodyText.includes('log in to apply');
+        bodyText.includes('log in to apply') ||
+        (bodyText.includes('sign in to continue') && bodyText.includes('google'));
       return { visiblePassword, visibleCaptcha, looksLikeVerification };
     });
 
     if (gateCheck.visibleCaptcha || gateCheck.visiblePassword || gateCheck.looksLikeVerification) {
       await this.captureView(session);
       const reason = gateCheck.visibleCaptcha
-        ? 'CAPTCHA / human verification detected. Complete it in the Chromium browser window, then click "Scan & Autofill This Page".'
-        : 'Login / Sign-in gate detected. Sign in inside the Chromium window until the application form opens, then click "Scan & Autofill This Page".';
+        ? 'CAPTCHA / human verification detected. Complete it in the browser, then click "Scan & Autofill This Page".'
+        : 'Sign-in gate detected. Tip: Use the Chrome Extension ("My Chrome" tab) to run inside your already-signed-in browser, or sign in here and click "Scan & Autofill This Page".';
       this.emit(session, 'paused_auth_or_captcha', reason, reason);
       return;
     }
 
-    this.emit(session, 'filling', 'Scanning application form fields and resume upload inputs...');
+    this.emit(session, 'filling', 'Scanning application form fields and widgets...');
 
     // Click initial "Apply" trigger button on job overview pages if no form inputs are visible yet
     const hasFormInputs = await page.evaluate(() => {
       return (
-        document.querySelectorAll('form input:not([type="hidden"]), form textarea, input[type="file"]').length > 1
+        document.querySelectorAll(
+          'input:not([type="hidden"]), textarea, select, [role="radiogroup"], [role="listbox"], [role="textbox"]'
+        ).length > 0
       );
     });
     if (!hasFormInputs) {
@@ -462,7 +553,7 @@ class WebApplyCopilotManager {
         )
         .first();
       if ((await applyTrigger.count()) > 0) {
-        this.emit(session, 'filling', 'Clicking job Apply button to reveal application form...');
+        this.emit(session, 'filling', 'Clicking job Apply button to reveal form...');
         await applyTrigger.click().catch(() => {});
         await page.waitForTimeout(1500);
         await this.captureView(session);
@@ -494,132 +585,237 @@ class WebApplyCopilotManager {
       }
     }
 
-    // Extract visible inputs
-    const fields = await page.evaluate<DetectedField[]>(() => {
-      document.querySelectorAll('[data-copilot-idx]').forEach((el) => el.removeAttribute('data-copilot-idx'));
-      const results: DetectedField[] = [];
-      const els = Array.from(document.querySelectorAll('input, textarea, select'));
+    // Universal DOM Scanner: supports Google Forms, ARIA widgets, React inputs, and standard HTML forms
+    const fields = await page.evaluate<ScannedDomField[]>(() => {
+      document.querySelectorAll('[data-copilot-idx]').forEach((el) => {
+        el.removeAttribute('data-copilot-idx');
+        el.removeAttribute('data-copilot-kind');
+      });
+
+      const results: ScannedDomField[] = [];
       let idx = 0;
-      for (const el of els) {
-        const htmlEl = el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
-        const style = window.getComputedStyle(htmlEl);
-        const rect = htmlEl.getBoundingClientRect();
-        if (style.display === 'none' || style.visibility === 'hidden' || (rect.width === 0 && rect.height === 0)) {
-          continue;
-        }
-        const tag = htmlEl.tagName.toLowerCase();
-        const type = tag === 'input' ? (htmlEl as HTMLInputElement).type.toLowerCase() : tag;
-        if (['hidden', 'submit', 'button', 'reset', 'file', 'image'].includes(type)) continue;
 
-        let label = '';
-        if (htmlEl.id) {
-          const lbl = document.querySelector(`label[for="${CSS.escape(htmlEl.id)}"]`);
-          if (lbl) label = lbl.textContent?.trim() || '';
-        }
-        if (!label) {
-          const parentLabel = htmlEl.closest('label');
-          if (parentLabel) label = parentLabel.textContent?.trim() || '';
-        }
-        if (!label) {
-          label = htmlEl.getAttribute('aria-label') || htmlEl.getAttribute('placeholder') || htmlEl.getAttribute('name') || '';
-        }
-        const options =
-          tag === 'select'
-            ? Array.from((htmlEl as HTMLSelectElement).options)
-                .map((o) => o.text.trim())
-                .filter(Boolean)
-            : [];
+      const isVisible = (el: Element): boolean => {
+        const s = window.getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return s.display !== 'none' && s.visibility !== 'hidden' && (r.width > 0 || r.height > 0);
+      };
 
-        htmlEl.setAttribute('data-copilot-idx', String(idx));
+      const resolveLabel = (el: Element): string => {
+        const ariaLabelledBy = el.getAttribute('aria-labelledby');
+        if (ariaLabelledBy) {
+          const text = ariaLabelledBy
+            .split(/\s+/)
+            .map((id) => document.getElementById(id)?.innerText?.trim() || '')
+            .filter(Boolean)
+            .join(' ');
+          if (text) return text.replace(/\s+/g, ' ').trim();
+        }
+        if ((el as HTMLElement).id) {
+          const lbl = document.querySelector(`label[for="${CSS.escape((el as HTMLElement).id)}"]`);
+          if (lbl?.textContent?.trim()) return lbl.textContent.trim();
+        }
+        const parentLbl = el.closest('label');
+        if (parentLbl?.textContent?.trim()) return parentLbl.textContent.trim();
+
+        const ariaLabel = el.getAttribute('aria-label')?.trim();
+        if (ariaLabel) return ariaLabel;
+
+        // Google Forms & modern card containers
+        const listItem = el.closest('[role="listitem"], fieldset, .form-group, .field');
+        if (listItem) {
+          const heading = listItem.querySelector('[role="heading"], legend, .M7eMe, h2, h3, h4, label');
+          if (heading?.textContent?.trim()) return heading.textContent.replace(/\s+/g, ' ').trim();
+        }
+        return (
+          el.getAttribute('placeholder') ||
+          el.getAttribute('name') ||
+          ''
+        )
+          .replace(/\s+/g, ' ')
+          .trim();
+      };
+
+      // 1. Google Forms / ARIA Radio Groups
+      const radioGroups = Array.from(document.querySelectorAll('[role="radiogroup"]'));
+      const handledRadios = new Set<Element>();
+      for (const rg of radioGroups) {
+        if (!isVisible(rg)) continue;
+        const radios = Array.from(rg.querySelectorAll('[role="radio"], input[type="radio"]'));
+        if (radios.length === 0) continue;
+        radios.forEach((r) => handledRadios.add(r));
+        const options = radios
+          .map((r) =>
+            (r.getAttribute('aria-label') || r.getAttribute('data-value') || r.parentElement?.innerText || '').trim()
+          )
+          .filter(Boolean);
+        rg.setAttribute('data-copilot-idx', String(idx));
+        rg.setAttribute('data-copilot-kind', 'radio_group');
         results.push({
           index: idx,
-          tag,
-          type,
-          name: htmlEl.getAttribute('name') || '',
-          id: htmlEl.id || '',
-          label: label.replace(/\s+/g, ' ').trim().slice(0, 140),
-          placeholder: htmlEl.getAttribute('placeholder') || '',
-          required: htmlEl.hasAttribute('required') || htmlEl.getAttribute('aria-required') === 'true',
+          fieldId: `f_${idx}`,
+          kind: 'radio_group',
+          type: 'radio_group',
+          label: resolveLabel(rg).slice(0, 180),
+          required: rg.getAttribute('aria-required') === 'true',
           options: options.slice(0, 25),
         });
         idx++;
       }
+
+      // 2. Google Forms / ARIA Listboxes (Dropdowns)
+      const listboxes = Array.from(document.querySelectorAll('[role="listbox"]'));
+      for (const lb of listboxes) {
+        if (!isVisible(lb)) continue;
+        const optTexts = Array.from(lb.querySelectorAll('[role="option"]'))
+          .map((o) => (o.textContent || o.getAttribute('data-value') || '').trim())
+          .filter((t) => t && t.toLowerCase() !== 'choose');
+        lb.setAttribute('data-copilot-idx', String(idx));
+        lb.setAttribute('data-copilot-kind', 'listbox');
+        results.push({
+          index: idx,
+          fieldId: `f_${idx}`,
+          kind: 'listbox',
+          type: 'listbox',
+          label: resolveLabel(lb).slice(0, 180),
+          required: lb.getAttribute('aria-required') === 'true',
+          options: optTexts.slice(0, 30),
+        });
+        idx++;
+      }
+
+      // 3. Google Forms Checkbox Groups inside [role="listitem"] (multiple [role="checkbox"])
+      const handledCheckboxes = new Set<Element>();
+      const listItems = Array.from(document.querySelectorAll('[role="listitem"], fieldset'));
+      for (const item of listItems) {
+        if (!isVisible(item)) continue;
+        const cbs = Array.from(item.querySelectorAll('[role="checkbox"], input[type="checkbox"]')).filter(
+          (c) => !handledCheckboxes.has(c)
+        );
+        if (cbs.length >= 2) {
+          cbs.forEach((c) => handledCheckboxes.add(c));
+          const options = cbs
+            .map((c) =>
+              (c.getAttribute('aria-label') || c.getAttribute('data-value') || c.parentElement?.innerText || '').trim()
+            )
+            .filter(Boolean);
+          item.setAttribute('data-copilot-idx', String(idx));
+          item.setAttribute('data-copilot-kind', 'checkbox_group');
+          results.push({
+            index: idx,
+            fieldId: `f_${idx}`,
+            kind: 'checkbox_group',
+            type: 'checkbox_group',
+            label: resolveLabel(item).slice(0, 180),
+            options: options.slice(0, 25),
+          });
+          idx++;
+        }
+      }
+
+      // 4. Native inputs, textareas, selects, single checkboxes
+      const nativeEls = Array.from(document.querySelectorAll('input, textarea, select, [role="checkbox"]'));
+      for (const el of nativeEls) {
+        if (handledRadios.has(el) || handledCheckboxes.has(el) || !isVisible(el)) continue;
+        const tag = el.tagName.toLowerCase();
+        const rawType =
+          el.getAttribute('role') === 'checkbox'
+            ? 'checkbox'
+            : tag === 'input'
+            ? (el as HTMLInputElement).type.toLowerCase()
+            : tag;
+        if (['hidden', 'submit', 'button', 'reset', 'file', 'image', 'radio'].includes(rawType)) continue;
+
+        const kind: ScannedDomField['kind'] =
+          tag === 'select'
+            ? 'select'
+            : tag === 'textarea'
+            ? 'textarea'
+            : rawType === 'checkbox'
+            ? 'checkbox'
+            : 'text';
+
+        const options =
+          tag === 'select'
+            ? Array.from((el as HTMLSelectElement).options)
+                .map((o) => o.text.trim())
+                .filter(Boolean)
+            : [];
+
+        el.setAttribute('data-copilot-idx', String(idx));
+        el.setAttribute('data-copilot-kind', kind);
+        results.push({
+          index: idx,
+          fieldId: `f_${idx}`,
+          kind,
+          type: rawType,
+          label: resolveLabel(el).slice(0, 180) || `Field #${idx + 1}`,
+          placeholder: el.getAttribute('placeholder') || '',
+          required: el.hasAttribute('required') || el.getAttribute('aria-required') === 'true',
+          options: options.slice(0, 25),
+        });
+        idx++;
+      }
+
       return results;
     });
 
     if (fields.length > 0) {
-      const bank = loadMasterBank();
-      const qaRows = db.prepare(`SELECT * FROM qa_defaults`).all() as Array<Record<string, unknown>>;
-      const qaDefaults: QaDefault[] = qaRows.map((r) => ({
-        id: String(r.id),
-        questionKey: String(r.question_key),
-        questionLabel: String(r.question_label),
-        answer: String(r.answer || ''),
+      const descriptors: UniversalFieldDescriptor[] = fields.map((f) => ({
+        fieldId: f.fieldId,
+        kind: f.kind,
+        type: f.type,
+        label: f.label,
+        placeholder: f.placeholder,
+        required: f.required,
+        options: f.options,
       }));
 
-      const prompt = `Map the candidate's saved profile and Q&A defaults to these web job application form fields.
-Only output values for fields you can confidently fill from the candidate's real info or reasonable short screening answers grounded in the profile and JD. Skip uncertain demographic/EEO fields unless a default applies. For <select> fields, pick an exact string from "options".
+      const { mappings } = await mapFieldsWithAi({
+        fields: descriptors,
+        jdText: session.jdText,
+        pageUrl: session.currentUrl,
+        pageTitle: session.pageTitle,
+      });
 
-Return valid JSON:
-{
-  "mappings": [
-    { "index": 0, "value": "string", "confidence": "high" }
-  ]
-}
-
-CANDIDATE PROFILE:
-${JSON.stringify({
-  profile: bank.profile,
-  topSkills: bank.skills.slice(0, 20).map((s) => s.name),
-  qaDefaults,
-})}
-
-FORM FIELDS:
-${JSON.stringify(fields)}
-
-JOB DESCRIPTION EXCERPT:
-${session.jdText.slice(0, 2000)}`;
-
-      const { data } = await keyPool.generateJson(prompt, (parsed) => FieldMappingSchema.parse(parsed));
-
-      const mapByIndex = new Map(data.mappings.map((m) => [m.index, m.value]));
+      const mapById = new Map(mappings.map((m) => [m.fieldId, m]));
       let filledCount = 0;
 
       for (const fieldMeta of fields) {
-        const val = (mapByIndex.get(fieldMeta.index) || '').trim();
-        if (!val) {
+        const mapped = mapById.get(fieldMeta.fieldId);
+        const val = (mapped?.value || '').trim();
+        const vals = mapped?.values || [];
+        if (!val && vals.length === 0) {
           report.push({
             index: fieldMeta.index,
-            label: fieldMeta.label || fieldMeta.name || `Field #${fieldMeta.index + 1}`,
+            label: fieldMeta.label,
             value: '',
             status: 'skipped',
           });
           continue;
         }
-        const locator = page.locator(`[data-copilot-idx="${fieldMeta.index}"]`).first();
         try {
-          if (fieldMeta.tag === 'select') {
-            await locator.selectOption({ label: val }).catch(async () => locator.selectOption(val));
+          const ok = await this.applyValueToTarget(page, fieldMeta.index, val, vals);
+          if (ok) {
             filledCount++;
-          } else if (fieldMeta.type === 'checkbox' || fieldMeta.type === 'radio') {
-            if (['yes', 'true', '1', 'checked'].includes(val.toLowerCase())) {
-              await locator.check();
-              filledCount++;
-            }
+            report.push({
+              index: fieldMeta.index,
+              label: fieldMeta.label,
+              value: vals.length > 0 ? vals.join(', ') : val,
+              status: 'filled',
+            });
           } else {
-            await locator.fill(val);
-            filledCount++;
+            report.push({
+              index: fieldMeta.index,
+              label: fieldMeta.label,
+              value: '',
+              status: 'skipped',
+            });
           }
-          report.push({
-            index: fieldMeta.index,
-            label: fieldMeta.label || fieldMeta.name || `Field #${fieldMeta.index + 1}`,
-            value: val,
-            status: 'filled',
-          });
         } catch {
           report.push({
             index: fieldMeta.index,
-            label: fieldMeta.label || fieldMeta.name || `Field #${fieldMeta.index + 1}`,
+            label: fieldMeta.label,
             value: '',
             status: 'skipped',
           });
@@ -639,12 +835,12 @@ ${session.jdText.slice(0, 2000)}`;
       this.emit(
         session,
         'filling',
-        `No text inputs detected on this screen${uploadedResume ? ' (PDF attached)' : ''}. Check the live preview below.`
+        `No fillable inputs detected on this screen${uploadedResume ? ' (PDF attached)' : ''}. Check the live preview below.`
       );
     }
 
     const pauseMsg =
-      'Paused for your review. Check the live screenshot & filled fields below, fill any skipped fields if needed, then click Continue / Submit (or click Submit inside the browser).';
+      'Paused for your review. Check the live screenshot & filled fields below, then click Continue / Submit.';
     this.emit(session, 'awaiting_user_submit', pauseMsg, pauseMsg);
   }
 }

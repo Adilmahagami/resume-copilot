@@ -278,10 +278,10 @@ test('WebApplyCopilot captures live screenshots, detects Next/Submit buttons, an
     },
   });
 
-  // Disable real keys temporarily & add fake key? No — use real pool or test with existing key if present, or mock keyPool.generateJson!
+  // Disable real keys temporarily & mock keyPool.generateJson cleanly
   const origGenerateJson = keyPool.generateJson.bind(keyPool);
   keyPool.generateJson = async () => ({
-    data: { mappings: [{ index: 0, value: 'Adil Demo', confidence: 'high' }] } as never,
+    data: { mappings: [{ fieldId: 'f_0', value: 'Adil Demo', values: [], confidence: 'high' }] } as never,
     keyLabel: 'Mock',
   });
 
@@ -304,7 +304,7 @@ test('WebApplyCopilot captures live screenshots, detects Next/Submit buttons, an
     }
 
     assert.ok(info, 'Session should exist');
-    assert.equal(info.state, 'awaiting_user_submit');
+    assert.equal(info.state, 'awaiting_user_submit', JSON.stringify(info.logs));
     assert.ok(info.screenshotUpdatedAt, 'Live screenshot should be captured');
     assert.ok(webApplyCopilot.getScreenshot(sessionId)!.subarray(0, 2).equals(Buffer.from([0xff, 0xd8])), 'Screenshot should be JPEG');
     assert.ok(info.filledFields.some((f) => f.status === 'uploaded'), 'Resume PDF should be uploaded');
@@ -328,6 +328,131 @@ test('WebApplyCopilot captures live screenshots, detects Next/Submit buttons, an
       isSubmit: true,
     });
     assert.equal(finalInfo.state, 'completed');
+  } finally {
+    keyPool.generateJson = origGenerateJson;
+    await webApplyCopilot.closeSession(sessionId, false);
+    mockServer.close();
+    if (fs.existsSync(pdf.fullPath)) fs.unlinkSync(pdf.fullPath);
+    delete process.env.COPILOT_HEADLESS;
+  }
+});
+
+test('Universal scanner handles Google Forms ARIA DOM (aria-labelledby, radiogroup, listbox, div[role=button] Submit)', async () => {
+  process.env.COPILOT_HEADLESS = '1';
+
+  const gformHtml = `<!doctype html><html><head><title>Google Form Test</title></head><body>
+    <form>
+      <div role="listitem">
+        <div role="heading" id="q_name">Full Name</div>
+        <input type="text" name="entry.1001" aria-labelledby="q_name" />
+      </div>
+      <div role="listitem">
+        <div role="heading" id="q_mode">Work Mode</div>
+        <div role="radiogroup" aria-labelledby="q_mode">
+          <div role="radio" aria-label="Remote" onclick="window.__mode='Remote'; this.setAttribute('aria-checked','true')">Remote</div>
+          <div role="radio" aria-label="Onsite" onclick="window.__mode='Onsite'; this.setAttribute('aria-checked','true')">Onsite</div>
+        </div>
+      </div>
+      <div role="listitem">
+        <div role="heading" id="q_stack">Primary Stack</div>
+        <div role="listbox" aria-labelledby="q_stack" onclick="document.getElementById('opts').style.display='block'">
+          <span>Choose</span>
+          <div id="opts" style="display:none">
+            <div role="option" data-value="React" onclick="window.__stack='React'; document.getElementById('opts').style.display='none'">React</div>
+            <div role="option" data-value="Python" onclick="window.__stack='Python'; document.getElementById('opts').style.display='none'">Python</div>
+          </div>
+        </div>
+      </div>
+      <div role="button" tabindex="0" onclick="document.body.innerHTML='<h1>Your response has been recorded.</h1>'"><span>Submit</span></div>
+    </form>
+  </body></html>`;
+
+  const mockServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(gformHtml);
+  });
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = mockServer.address() as { port: number };
+  const targetUrl = `http://127.0.0.1:${addr.port}/`;
+
+  const pdf = await exportResumeToPdf({
+    resumeId: 'test-gform',
+    company: 'GForm',
+    jobTitle: 'Tester',
+    resume: {
+      header: {
+        fullName: 'Adil Test',
+        email: 'adil@example.com',
+        phone: '',
+        location: '',
+        headline: 'Dev',
+        linkedinUrl: '',
+        githubUrl: '',
+        portfolioUrl: '',
+      },
+      summary: 'React dev',
+      summaryIsAiSuggested: false,
+      skillGroups: [],
+      experiences: [],
+      projects: [],
+      education: [],
+      paperSize: 'A4',
+    },
+  });
+
+  const origGenerateJson = keyPool.generateJson.bind(keyPool);
+  let capturedFieldLabels: string[] = [];
+  keyPool.generateJson = async (prompt) => {
+    const match = prompt.match(/DETECTED FORM FIELDS:\n([\s\S]+)$/);
+    if (match) {
+      const parsed = JSON.parse(match[1]) as Array<{ fieldId: string; label: string }>;
+      capturedFieldLabels = parsed.map((f) => f.label);
+    }
+    return {
+      data: {
+        mappings: [
+          { fieldId: 'f_0', value: 'Remote', values: [], confidence: 'high' },
+          { fieldId: 'f_1', value: 'React', values: [], confidence: 'high' },
+          { fieldId: 'f_2', value: 'Adil Test', values: [], confidence: 'high' },
+        ],
+      } as never,
+      keyLabel: 'Mock',
+    };
+  };
+
+  const sessionId = 'test-gform-session';
+  try {
+    await webApplyCopilot.startSession({
+      sessionId,
+      applicationId: 'non-existent-app-id',
+      targetUrl,
+      pdfPath: pdf.fullPath,
+      jdText: 'React Frontend Developer Remote',
+    });
+
+    let info = webApplyCopilot.getSessionInfo(sessionId);
+    const deadline = Date.now() + 15000;
+    while (info && info.state !== 'awaiting_user_submit' && info.state !== 'error' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      info = webApplyCopilot.getSessionInfo(sessionId);
+    }
+
+    assert.ok(info);
+    assert.equal(info.state, 'awaiting_user_submit', JSON.stringify(info.logs));
+    assert.ok(capturedFieldLabels.includes('Work Mode'), 'Should resolve radiogroup label via aria-labelledby');
+    assert.ok(capturedFieldLabels.includes('Primary Stack'), 'Should resolve listbox label via aria-labelledby');
+    assert.ok(capturedFieldLabels.includes('Full Name'), 'Should resolve opaque entry.1001 label via aria-labelledby');
+    assert.equal(info.filledFields.filter((f) => f.status === 'filled').length, 3, 'All 3 Google Form fields should fill');
+
+    const submitBtn = info.detectedButtons.find((b) => b.kind === 'submit');
+    assert.ok(submitBtn && submitBtn.text === 'Submit', 'Google Forms div[role=button] Submit should be detected');
+
+    const submitted = await webApplyCopilot.performAction(sessionId, {
+      action: 'click_button',
+      buttonIndex: submitBtn.index,
+      isSubmit: true,
+    });
+    assert.equal(submitted.state, 'completed');
   } finally {
     keyPool.generateJson = origGenerateJson;
     await webApplyCopilot.closeSession(sessionId, false);

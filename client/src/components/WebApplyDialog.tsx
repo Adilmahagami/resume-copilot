@@ -2,10 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
+  Copy,
   Eye,
   Globe,
   Monitor,
   Play,
+  Puzzle,
   RefreshCw,
   RotateCw,
   Send,
@@ -30,8 +32,35 @@ export function WebApplyDialog({ open, resume, onClose, onExportPdfFirst, onUpda
   const [launching, setLaunching] = useState(false);
   const [acting, setActing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [extNotice, setExtNotice] = useState<string | null>(null);
+  const [extInstalled, setExtInstalled] = useState(() => Boolean(document.documentElement.dataset.resumeCopilotExt));
+  const [autoSubmitExt, setAutoSubmitExt] = useState(false);
+  const [copiedExtPath, setCopiedExtPath] = useState(false);
   const [fieldEdits, setFieldEdits] = useState<Record<number, string>>({});
   const eventSrcRef = useRef<EventSource | null>(null);
+
+  useEffect(() => {
+    const onReady = () => setExtInstalled(true);
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.source !== window || ev.data?.source !== 'resume-copilot-ext') return;
+      if (ev.data.type === 'PONG_EXTENSION') {
+        setExtInstalled(true);
+      } else if (ev.data.type === 'OPEN_AND_FILL_RESULT') {
+        if (ev.data.payload?.ok) {
+          setExtNotice('Opened in your Chrome browser tab! Watch the floating Resume Copilot panel fill the form.');
+        } else {
+          setError(ev.data.payload?.error || 'Extension could not open the tab.');
+        }
+      }
+    };
+    window.addEventListener('resume-copilot-ext-ready', onReady);
+    window.addEventListener('message', onMsg);
+    window.postMessage({ source: 'resume-copilot-ui', type: 'PING_EXTENSION' }, '*');
+    return () => {
+      window.removeEventListener('resume-copilot-ext-ready', onReady);
+      window.removeEventListener('message', onMsg);
+    };
+  }, []);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -41,7 +70,10 @@ export function WebApplyDialog({ open, resume, onClose, onExportPdfFirst, onUpda
       setSessionId(null);
       setSession(null);
       setError(null);
+      setExtNotice(null);
       setFieldEdits({});
+      setExtInstalled(Boolean(document.documentElement.dataset.resumeCopilotExt));
+      window.postMessage({ source: 'resume-copilot-ui', type: 'PING_EXTENSION' }, '*');
       dlg.showModal();
     } else if (!open && dlg.open) {
       eventSrcRef.current?.close();
@@ -77,6 +109,39 @@ export function WebApplyDialog({ open, resume, onClose, onExportPdfFirst, onUpda
       es.close();
     };
   }, [sessionId]);
+
+  async function handleOpenInMyChrome() {
+    if (!resume) return;
+    setError(null);
+    setExtNotice(null);
+    if (!targetUrl.trim()) {
+      setError('Enter the Google Form or job URL first.');
+      return;
+    }
+    setLaunching(true);
+    try {
+      if (!resume.hasPdf) {
+        const exported = await onExportPdfFirst();
+        if (!exported) throw new Error('Could not export resume PDF first.');
+      }
+      window.postMessage(
+        {
+          source: 'resume-copilot-ui',
+          type: 'OPEN_AND_FILL',
+          payload: {
+            targetUrl: targetUrl.trim(),
+            resumeId: resume.id,
+            autoSubmit: autoSubmitExt,
+          },
+        },
+        window.location.origin
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to launch in Chrome.');
+    } finally {
+      setLaunching(false);
+    }
+  }
 
   async function handleLaunch(e: React.FormEvent) {
     e.preventDefault();
@@ -198,7 +263,7 @@ export function WebApplyDialog({ open, resume, onClose, onExportPdfFirst, onUpda
           <form onSubmit={handleLaunch} className="space-y-4">
             <div className="flex flex-col gap-1.5">
               <label htmlFor="web-apply-url" className="text-sm font-medium text-slate-700">
-                Job Application URL *
+                Form or Job Application URL (Google Form, Greenhouse, LinkedIn, Any URL) *
               </label>
               <input
                 id="web-apply-url"
@@ -209,10 +274,75 @@ export function WebApplyDialog({ open, resume, onClose, onExportPdfFirst, onUpda
                 autoCapitalize="none"
                 value={targetUrl}
                 onChange={(e) => setTargetUrl(e.target.value)}
-                placeholder="https://boards.greenhouse.io/company/jobs/12345"
+                placeholder="https://docs.google.com/forms/... or https://boards.greenhouse.io/..."
                 className="rounded-xl border border-slate-300 px-3 py-2"
               />
             </div>
+
+            {/* Mode 1: Real Signed-In Chrome Browser Extension */}
+            <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-blue-950">
+                  <Puzzle className="size-4 text-blue-700" aria-hidden={true} />
+                  Option 1: Your Real Signed-In Chrome Browser (Recommended)
+                </div>
+                <span
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                    extInstalled ? 'bg-emerald-100 text-emerald-900' : 'bg-amber-100 text-amber-900'
+                  }`}
+                >
+                  {extInstalled ? 'Extension Connected' : '1-Time Setup Needed'}
+                </span>
+              </div>
+
+              {extInstalled ? (
+                <div className="space-y-2.5">
+                  <p className="text-xs text-blue-900">
+                    Opens in your current Chrome browser with all your existing Google/LinkedIn logins—watch it fill every field live and click Next/Submit right on the page.
+                  </p>
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-blue-950 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoSubmitExt}
+                      onChange={(e) => setAutoSubmitExt(e.target.checked)}
+                      className="size-4 accent-blue-700"
+                    />
+                    Auto-click Submit right after filling fields
+                  </label>
+                </div>
+              ) : (
+                <div className="text-xs text-blue-950 space-y-1.5">
+                  <p>Load the companion Chrome Extension once so autofill runs directly inside your signed-in Chrome:</p>
+                  <ol className="list-decimal pl-5 space-y-0.5">
+                    <li>Open <code>chrome://extensions</code> in Chrome and turn on <strong>Developer mode</strong>.</li>
+                    <li>Click <strong>Load unpacked</strong> and select:</li>
+                  </ol>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <code className="rounded bg-white border border-blue-200 px-2 py-1 text-[11px]">
+                      C:\Users\HP\Documents\ai-resume-copilot\extension
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText('C:\\Users\\HP\\Documents\\ai-resume-copilot\\extension');
+                        setCopiedExtPath(true);
+                        setTimeout(() => setCopiedExtPath(false), 2000);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-white border border-blue-300 px-2.5 py-1 text-[11px] font-semibold text-blue-900"
+                    >
+                      <Copy className="size-3" aria-hidden={true} />
+                      {copiedExtPath ? 'Copied!' : 'Copy Path'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {extNotice && (
+              <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900">
+                {extNotice}
+              </div>
+            )}
 
             {error && (
               <div role="status" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
@@ -220,7 +350,7 @@ export function WebApplyDialog({ open, resume, onClose, onExportPdfFirst, onUpda
               </div>
             )}
 
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={onClose}
@@ -228,13 +358,24 @@ export function WebApplyDialog({ open, resume, onClose, onExportPdfFirst, onUpda
               >
                 Cancel
               </button>
+              {extInstalled && (
+                <button
+                  type="button"
+                  disabled={launching}
+                  onClick={handleOpenInMyChrome}
+                  className="inline-flex items-center gap-2 rounded-xl bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                >
+                  <Puzzle className="size-4" aria-hidden={true} />
+                  {launching ? 'Opening...' : 'Open in My Chrome & Autofill'}
+                </button>
+              )}
               <button
                 type="submit"
                 disabled={launching}
-                className="inline-flex items-center gap-2 rounded-xl bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
               >
                 <Play className="size-4" aria-hidden={true} />
-                {launching ? 'Launching Browser...' : 'Open & Autofill'}
+                {launching ? 'Launching...' : 'Run in Playwright Window'}
               </button>
             </div>
           </form>

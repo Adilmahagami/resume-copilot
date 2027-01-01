@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Resume Copilot Autofill</title>
+    <style>
+      body {
+        width: 340px;
+        margin: 0;
+        padding: 14px;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+      }
+      h1 {
+        font-size: 16px;
+        margin: 0 0 4px 0;
+      }
+      p.sub {
+        font-size: 12px;
+        color: #475569;
+        margin: 0 0 12px 0;
+      }
+      label {
+        display: block;
+        font-size: 12px;
+        font-weight: 600;
+        margin-bottom: 4px;
+      }
+      select {
+        width: 100%;
+        padding: 8px;
+        border-radius: 8px;
+        border: 1px solid #cbd5e1;
+        margin-bottom: 10px;
+        font-size: 13px;
+      }
+      .check {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+        font-weight: 500;
+        margin-bottom: 12px;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      button {
+        flex: 1;
+        border: none;
+        border-radius: 8px;
+        padding: 9px 12px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .primary {
+        background: #1d4ed8;
+        color: #fff;
+      }
+      .secondary {
+        background: #059669;
+        color: #fff;
+      }
+      .neutral {
+        background: #e2e8f0;
+        color: #0f172a;
+      }
+      #status {
+        margin-top: 8px;
+        font-size: 12px;
+        color: #334155;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Resume Copilot</h1>
+    <p class="sub">Fills Google Forms &amp; job forms directly in your signed-in Chrome tab.</p>
+
+    <label for="resume-select">Tailored Resume &amp; JD Context</label>
+    <select id="resume-select">
+      <option value="">Use Master Profile only</option>
+    </select>
+
+    <label class="check">
+      <input type="checkbox" id="auto-submit" />
+      Auto-click Submit after filling fields
+    </label>
+
+    <div class="row">
+      <button type="button" id="fill-btn" class="primary">Autofill Current Tab</button>
+    </div>
+    <div class="row">
+      <button type="button" id="next-btn" class="neutral">Click Next</button>
+      <button type="button" id="submit-btn" class="secondary">Click Submit</button>
+    </div>
+
+    <div id="status" role="status" aria-live="polite"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>
