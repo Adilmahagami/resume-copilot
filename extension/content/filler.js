@@ -38,7 +38,6 @@
     const ariaLabel = el.getAttribute('aria-label')?.trim();
     if (ariaLabel) return ariaLabel;
 
-    // Google Forms & modern form cards
     const container = el.closest('[role="listitem"], fieldset, .form-group, .field, .question');
     if (container) {
       const heading = container.querySelector('[role="heading"], legend, .M7eMe, h2, h3, h4, label');
@@ -53,7 +52,10 @@
     const descriptors = [];
     let idx = 0;
 
-    // 1. Radio groups (Google Forms [role="radiogroup"] & native radio groups)
+    // Scan ALL file inputs (including display:none / opacity:0 inputs behind custom Upload dropzones!)
+    const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+
+    // 1. Radio groups
     const handledRadios = new Set();
     for (const rg of document.querySelectorAll('[role="radiogroup"]')) {
       if (!isVisible(rg)) continue;
@@ -75,7 +77,6 @@
       });
     }
 
-    // Native <input type="radio"> groups not inside [role="radiogroup"]
     const nativeRadioGroups = new Map();
     for (const r of document.querySelectorAll('input[type="radio"]')) {
       if (handledRadios.has(r) || !isVisible(r)) continue;
@@ -117,7 +118,7 @@
       });
     }
 
-    // 3. Checkbox groups inside [role="listitem"] or <fieldset>
+    // 3. Checkbox groups
     const handledCheckboxes = new Set();
     for (const container of document.querySelectorAll('[role="listitem"], fieldset')) {
       if (!isVisible(container)) continue;
@@ -142,7 +143,6 @@
     }
 
     // 4. Text inputs, textareas, selects, single checkboxes, contenteditable
-    const fileInputs = [];
     for (const el of document.querySelectorAll('input, textarea, select, [role="checkbox"], [contenteditable="true"]')) {
       if (handledRadios.has(el) || handledCheckboxes.has(el) || !isVisible(el)) continue;
       const tag = el.tagName.toLowerCase();
@@ -155,11 +155,7 @@
           ? (el.type || 'text').toLowerCase()
           : tag;
 
-      if (rawType === 'file') {
-        fileInputs.push(el);
-        continue;
-      }
-      if (['hidden', 'submit', 'button', 'reset', 'image', 'radio'].includes(rawType)) continue;
+      if (['hidden', 'submit', 'button', 'reset', 'file', 'image', 'radio'].includes(rawType)) continue;
       if (el.getAttribute('contenteditable') === 'true' && el.querySelector('input, textarea')) continue;
 
       const kind =
@@ -191,7 +187,7 @@
       });
     }
 
-    // 5. Scan Next / Submit buttons (supports Google Forms <div role="button">!)
+    // 5. Scan Next / Submit / Add File buttons
     const buttons = [];
     const seenBtn = new Set();
     for (const el of document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"], a[href]')) {
@@ -217,6 +213,8 @@
         kind = 'next';
       } else if (/\b(apply for this job|apply now|easy apply)\b/.test(lower)) {
         kind = 'apply_trigger';
+      } else if (/^(add file|upload file|upload resume|attach resume|choose file)$/.test(lower)) {
+        kind = 'add_file';
       }
       if (!kind) continue;
       const key = `${kind}:${lower}`;
@@ -363,7 +361,9 @@
     const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
 
     const nextBtn = state.buttons.find((b) => b.kind === 'next' || b.kind === 'apply_trigger');
+    const addFileBtn = state.buttons.find((b) => b.kind === 'add_file');
     const submitBtn = state.buttons.find((b) => b.kind === 'submit');
+    const pdfInfo = state.pdfInfo;
 
     shadow.innerHTML = `
       <style>
@@ -374,19 +374,21 @@
           border: 1px solid #334155;
           border-radius: 14px;
           padding: 12px 14px;
-          width: 310px;
+          width: 330px;
           box-shadow: 0 12px 30px rgba(0,0,0,0.35);
           font-size: 13px;
         }
         .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
         .title { font-weight: 700; font-size: 13px; }
         .close { background: transparent; border: none; color: #94a3b8; cursor: pointer; font-size: 16px; padding: 2px 6px; }
-        .status { color: #cbd5e1; font-size: 12px; line-height: 1.4; margin-bottom: 10px; }
+        .status { color: #cbd5e1; font-size: 12px; line-height: 1.4; margin-bottom: 8px; }
+        .pdf-box { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 11px; color: #e2e8f0; }
         .actions { display: flex; flex-wrap: wrap; gap: 6px; }
         button.btn {
           border: none; border-radius: 8px; padding: 7px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
         }
         .btn-fill { background: #2563eb; color: #fff; }
+        .btn-file { background: #7c3aed; color: #fff; }
         .btn-next { background: #d97706; color: #fff; }
         .btn-submit { background: #059669; color: #fff; }
         .btn-mark { background: #334155; color: #f8fafc; }
@@ -397,8 +399,18 @@
           <button type="button" class="close" id="rc-close" aria-label="Hide panel">×</button>
         </div>
         <div class="status">${state.statusText}</div>
+        ${
+          addFileBtn && pdfInfo?.pdfPath
+            ? `<div class="pdf-box">
+                 <strong>PDF Upload Required:</strong> Click <em>Attach PDF</em> below (or paste copied path in Browse -> <code>Ctrl+V</code>):<br/>
+                 <span style="color:#93c5fd;">${pdfInfo.filename}</span>
+               </div>`
+            : ''
+        }
         <div class="actions">
           <button type="button" class="btn btn-fill" id="rc-rescan">Autofill Page</button>
+          ${addFileBtn ? `<button type="button" class="btn btn-file" id="rc-addfile">Attach PDF (${addFileBtn.text})</button>` : ''}
+          ${pdfInfo?.pdfPath ? `<button type="button" class="btn btn-mark" id="rc-copypath">Copy PDF Path</button>` : ''}
           ${nextBtn ? `<button type="button" class="btn btn-next" id="rc-next">Continue: ${nextBtn.text}</button>` : ''}
           ${submitBtn ? `<button type="button" class="btn btn-submit" id="rc-submit">Submit (${submitBtn.text})</button>` : ''}
           <button type="button" class="btn btn-mark" id="rc-applied">Mark Applied</button>
@@ -410,6 +422,31 @@
     shadow.getElementById('rc-rescan').addEventListener('click', () => {
       void runAutofill(state.config);
     });
+
+    if (addFileBtn) {
+      shadow.getElementById('rc-addfile').addEventListener('click', async () => {
+        if (pdfInfo?.pdfPath) {
+          await navigator.clipboard?.writeText(pdfInfo.pdfPath).catch(() => {});
+        }
+        addFileBtn.el.click();
+        renderFloatingPanel({
+          ...state,
+          statusText: pdfInfo?.pdfPath
+            ? 'Opened picker & copied PDF path! If Browse opens, press Ctrl+V then Enter.'
+            : 'Opened file upload picker!',
+        });
+      });
+    }
+
+    if (pdfInfo?.pdfPath) {
+      shadow.getElementById('rc-copypath').addEventListener('click', async () => {
+        await navigator.clipboard?.writeText(pdfInfo.pdfPath).catch(() => {});
+        renderFloatingPanel({
+          ...state,
+          statusText: 'Copied exact PDF path to clipboard! Paste with Ctrl+V in Browse dialog.',
+        });
+      });
+    }
 
     if (nextBtn) {
       shadow.getElementById('rc-next').addEventListener('click', async () => {
@@ -453,29 +490,44 @@
     renderFloatingPanel({
       config,
       buttons: scan.buttons,
-      statusText: `Scanning ${scan.descriptors.length} form field(s) with your profile & AI...`,
+      pdfInfo: null,
+      statusText: `Preparing resume PDF & scanning ${scan.descriptors.length} form field(s)...`,
     });
 
+    // Always resolve/export tailored PDF so it's ready for either direct <input type="file"> OR Google Picker/Copy Path
+    let pdfInfo = null;
+    try {
+      const pdfRes = await chrome.runtime.sendMessage({
+        type: 'API_GET_PDF',
+        resumeId: config.resumeId || '',
+      });
+      if (pdfRes?.ok && pdfRes.pdf) {
+        pdfInfo = pdfRes.pdf;
+      }
+    } catch {
+      // ignore if user has no resume created yet
+    }
+
     let attachedPdf = false;
-    if (scan.fileInputs.length > 0 && config.resumeId) {
+    if (scan.fileInputs.length > 0 && pdfInfo?.base64) {
       try {
-        const pdfRes = await chrome.runtime.sendMessage({ type: 'API_GET_PDF', resumeId: config.resumeId });
-        if (pdfRes?.ok && pdfRes.pdf?.base64) {
-          const bin = atob(pdfRes.pdf.base64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          const file = new File([bytes], pdfRes.pdf.filename || 'resume.pdf', { type: 'application/pdf' });
-          const dt = new DataTransfer();
-          dt.items.add(file);
-          for (const input of scan.fileInputs) {
-            input.files = dt.files;
-            input.dispatchEvent(new Event('change', { bubbles: true }));
-            attachedPdf = true;
-            break;
-          }
+        const bin = atob(pdfInfo.base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const file = new File([bytes], pdfInfo.filename || 'resume.pdf', { type: 'application/pdf' });
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        for (const input of scan.fileInputs) {
+          const idOrName = ((input.id || '') + ' ' + (input.name || '')).toLowerCase();
+          if (idOrName.includes('cover')) continue;
+          input.files = dt.files;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          attachedPdf = true;
+          break;
         }
       } catch {
-        // ignore if PDF not exported yet
+        // ignore if site blocks programmatic file assignment
       }
     }
 
@@ -484,6 +536,7 @@
       renderFloatingPanel({
         config,
         buttons: scan.buttons,
+        pdfInfo,
         statusText: applyTrigger
           ? `No form inputs visible yet. Click "Continue: ${applyTrigger.text}" to open the form.`
           : 'No fillable form inputs found on this view. Scroll or click Next, then click Autofill Page.',
@@ -494,7 +547,7 @@
     const res = await chrome.runtime.sendMessage({
       type: 'API_MAP_FIELDS',
       payload: {
-        resumeId: config.resumeId || undefined,
+        resumeId: pdfInfo?.resumeId || config.resumeId || undefined,
         pageUrl: location.href,
         pageTitle: document.title,
         fields: scan.descriptors,
@@ -505,6 +558,7 @@
       renderFloatingPanel({
         config,
         buttons: scan.buttons,
+        pdfInfo,
         statusText: `Error: ${res?.error || 'Could not reach http://127.0.0.1:4173'}`,
       });
       return;
@@ -525,17 +579,22 @@
     await highlightBatch(highlighted);
 
     const postScan = scanPageFieldsAndButtons();
-    const msg = `Filled ${filled}/${scan.descriptors.length} fields${attachedPdf ? ' + attached PDF' : ''}. Review & click Continue/Submit!`;
-    renderFloatingPanel({ config, buttons: postScan.buttons, statusText: msg });
+    const hasAddFile = postScan.buttons.some((b) => b.kind === 'add_file');
+    const msg = hasAddFile && !attachedPdf
+      ? `Filled ${filled}/${scan.descriptors.length} fields! Click "Attach PDF" below to upload your resume.`
+      : `Filled ${filled}/${scan.descriptors.length} fields${attachedPdf ? ' + attached PDF' : ''}. Review & click Continue/Submit!`;
 
-    if (config.autoSubmit) {
+    renderFloatingPanel({ config, buttons: postScan.buttons, pdfInfo, statusText: msg });
+
+    // Only auto-submit when there is NO unresolved Add File upload button waiting!
+    if (config.autoSubmit && !(hasAddFile && !attachedPdf)) {
       const submitBtn = postScan.buttons.find((b) => b.kind === 'submit');
       if (submitBtn && filled > 0) {
         submitBtn.el.click();
         await chrome.runtime.sendMessage({
           type: 'API_MARK_APPLIED',
           payload: {
-            resumeId: config.resumeId || '',
+            resumeId: pdfInfo?.resumeId || config.resumeId || '',
             targetUrl: location.href,
             pageTitle: document.title,
           },
@@ -543,6 +602,7 @@
         renderFloatingPanel({
           config,
           buttons: [],
+          pdfInfo,
           statusText: `Filled ${filled} fields and clicked "${submitBtn.text}"!`,
         });
       }

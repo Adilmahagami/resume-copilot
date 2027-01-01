@@ -24,6 +24,8 @@ const UpdateResumeBody = z.object({
 });
 
 function rowToResumeSummary(r: Record<string, unknown>) {
+  const rawPath = String(r.pdf_path || '');
+  const hasPdf = Boolean(rawPath && fs.existsSync(rawPath));
   return {
     id: String(r.id),
     jobTitle: String(r.job_title),
@@ -34,7 +36,8 @@ function rowToResumeSummary(r: Record<string, unknown>) {
     tailoringMode: String(r.tailoring_mode),
     matchScore: Number(r.match_score || 0),
     pdfFilename: String(r.pdf_filename || ''),
-    hasPdf: Boolean(r.pdf_path && fs.existsSync(String(r.pdf_path))),
+    pdfPath: hasPdf ? rawPath : '',
+    hasPdf,
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
   };
@@ -226,6 +229,7 @@ export async function resumesRoutes(app: FastifyInstance): Promise<void> {
 
       return {
         filename: exported.filename,
+        pdfPath: exported.fullPath,
         sizeBytes: exported.sizeBytes,
         downloadUrl: `/api/resumes/${req.params.id}/pdf?download=1`,
         viewUrl: `/api/resumes/${req.params.id}/pdf`,

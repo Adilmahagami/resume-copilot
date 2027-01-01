@@ -15,13 +15,33 @@ async function apiJson(path, options) {
   return data;
 }
 
-async function fetchPdfBase64(resumeId) {
+async function resolveResumeId(explicitId) {
+  if (explicitId) return explicitId;
+  const { selectedResumeId } = await chrome.storage.local.get('selectedResumeId');
+  if (selectedResumeId) return selectedResumeId;
+  const list = await apiJson('/api/resumes');
+  return list.resumes?.[0]?.id || '';
+}
+
+async function fetchPdfBase64(explicitResumeId) {
+  const resumeId = await resolveResumeId(explicitResumeId);
   if (!resumeId) return null;
+
+  let detail = await apiJson(`/api/resumes/${encodeURIComponent(resumeId)}`);
+  if (!detail.hasPdf) {
+    const exported = await apiJson(`/api/resumes/${encodeURIComponent(resumeId)}/export-pdf`, {
+      method: 'POST',
+    });
+    detail = {
+      ...detail,
+      hasPdf: true,
+      pdfFilename: exported.filename,
+      pdfPath: exported.pdfPath || '',
+    };
+  }
+
   const res = await fetch(`${API_BASE}/api/resumes/${encodeURIComponent(resumeId)}/pdf`);
   if (!res.ok) return null;
-  const disp = res.headers.get('content-disposition') || '';
-  const match = disp.match(/filename="([^"]+)"/i);
-  const filename = match ? match[1] : 'resume.pdf';
   const buf = await res.arrayBuffer();
   const bytes = new Uint8Array(buf);
   let binary = '';
@@ -29,17 +49,26 @@ async function fetchPdfBase64(resumeId) {
   for (let i = 0; i < bytes.length; i += chunkSize) {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
-  return { filename, base64: btoa(binary) };
+  return {
+    resumeId,
+    filename: detail.pdfFilename || 'resume.pdf',
+    pdfPath: detail.pdfPath || '',
+    base64: btoa(binary),
+  };
 }
 
 async function injectAndRunFiller(tabId, config) {
+  const resumeId = await resolveResumeId(config.resumeId);
+  await chrome.storage.session.set({
+    activeResumeSession: { resumeId, updatedAt: Date.now() },
+  });
   await chrome.scripting.executeScript({
     target: { tabId },
     files: ['content/filler.js'],
   });
   await chrome.tabs.sendMessage(tabId, {
     type: 'RUN_AUTOFILL',
-    payload: config,
+    payload: { ...config, resumeId },
   });
 }
 
@@ -56,22 +85,24 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     try {
       if (message.type === 'OPEN_AND_FILL') {
         const { targetUrl, resumeId, autoSubmit } = message.payload || {};
         if (!targetUrl) throw new Error('Target URL is required.');
-        await chrome.storage.local.set({ selectedResumeId: resumeId || '' });
+        const resolvedId = await resolveResumeId(resumeId);
+        await chrome.storage.local.set({ selectedResumeId: resolvedId });
 
         const tab = await chrome.tabs.create({ url: targetUrl, active: true });
         await chrome.storage.session.set({
           pendingJob: {
             tabId: tab.id,
-            resumeId: resumeId || '',
+            resumeId: resolvedId,
             targetUrl,
             autoSubmit: Boolean(autoSubmit),
           },
+          activeResumeSession: { resumeId: resolvedId, updatedAt: Date.now() },
         });
         sendResponse({ ok: true, tabId: tab.id });
         return;
@@ -80,9 +111,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message.type === 'FILL_ACTIVE_TAB') {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (!tab?.id) throw new Error('No active browser tab found.');
-        await chrome.storage.local.set({ selectedResumeId: message.resumeId || '' });
+        const resolvedId = await resolveResumeId(message.resumeId);
+        await chrome.storage.local.set({ selectedResumeId: resolvedId });
         await injectAndRunFiller(tab.id, {
-          resumeId: message.resumeId || '',
+          resumeId: resolvedId,
           autoSubmit: Boolean(message.autoSubmit),
         });
         sendResponse({ ok: true, tabId: tab.id });
